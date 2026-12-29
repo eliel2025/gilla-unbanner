@@ -1,0 +1,348 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK (use preinstalled, no broken action)
+        run: |
+          SDK=/usr/local/lib/android/sdk
+          CMDLINE=$(ls -d $SDK/cmdline-tools/*/bin 2>/dev/null | head -1)
+          if [ -z "$CMDLINE" ]; then
+            echo "cmdline-tools not found under $SDK"
+            ls -la $SDK || true
+            exit 1
+          fi
+          echo "Using sdkmanager: $CMDLINE/sdkmanager"
+          export ANDROID_HOME=$SDK
+          export ANDROID_SDK_ROOT=$SDK
+          export PATH=$CMDLINE:$SDK/platform-tools:$PATH
+          echo "ANDROID_HOME=$SDK" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$SDK" >> $GITHUB_ENV
+          echo "$CMDLINE" >> $GITHUB_PATH
+          echo "$SDK/platform-tools" >> $GITHUB_PATH
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: Write project files (including full root HWID script)
+        run: |
+          mkdir -p app/src/main/java/com/ollie/gillaunbanner
+          mkdir -p app/src/main/assets
+          mkdir -p app/src/main/res/layout
+          mkdir -p app/src/main/res/values
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { gradlePluginPortal(); google(); mavenCentral() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven { url 'https://jitpack.io' }
+              }
+          }
+          rootProject.name = "gilla-unbanner"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.0' apply false }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat > local.properties <<EOF
+          sdk.dir=$ANDROID_HOME
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.ollie.gillaunbanner'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.ollie.gillaunbanner"
+                  minSdk 29; targetSdk 34
+                  versionCode 1; versionName "1.0"
+              }
+              buildTypes {
+                  release { minifyEnabled false; signingConfig signingConfigs.debug }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies {
+              implementation 'androidx.appcompat:appcompat:1.6.1'
+              implementation 'com.google.android.material:material:1.11.0'
+              implementation 'com.github.topjohnwu.libsu:core:5.2.2'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="@string/app_name"
+                  android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Gilla Unbanner</string>
+              <string name="run">RUN ROOT UNBAN</string>
+              <string name="idle">Ready. Tap to run.</string>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/layout/activity_main.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical"
+              android:padding="24dp">
+              <Button
+                  android:id="@+id/run"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="@string/run"/>
+              <ScrollView
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1"
+                  android:layout_marginTop="16dp">
+                  <TextView
+                      android:id="@+id/status"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:fontFamily="monospace"
+                      android:textSize="12sp"
+                      android:text="@string/idle"/>
+              </ScrollView>
+          </LinearLayout>
+          EOF
+
+          cat > app/src/main/java/com/ollie/gillaunbanner/MainActivity.java <<'EOF'
+          package com.ollie.gillaunbanner;
+
+          import android.os.Bundle;
+          import android.widget.Button;
+          import android.widget.TextView;
+          import androidx.appcompat.app.AppCompatActivity;
+          import com.topjohnwu.superuser.Shell;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+
+          public class MainActivity extends AppCompatActivity {
+              static {
+                  Shell.setDefaultBuilder(Shell.Builder.create()
+                          .setFlags(Shell.FLAG_REDIRECT_STDERR | Shell.FLAG_MOUNT_MASTER)
+                          .setTimeout(60));
+              }
+              private TextView status;
+              private Button runBtn;
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  setContentView(R.layout.activity_main);
+                  status = findViewById(R.id.status);
+                  runBtn = findViewById(R.id.run);
+                  runBtn.setOnClickListener(v -> runScript());
+              }
+              private void runScript() {
+                  runBtn.setEnabled(false);
+                  status.setText("Requesting root...");
+                  new Thread(() -> {
+                      try {
+                          File script = new File(getFilesDir(), "gilla_unban.sh");
+                          try (InputStream is = getAssets().open("gilla_unban.sh");
+                               OutputStream os = new FileOutputStream(script)) {
+                              byte[] buf = new byte[8192];
+                              int n;
+                              while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
+                          }
+                          Shell.Result r = Shell.cmd("sh " + script.getAbsolutePath()).exec();
+                          StringBuilder out = new StringBuilder();
+                          out.append("exit=").append(r.getCode()).append("\n\n");
+                          for (String l : r.getOut()) out.append(l).append("\n");
+                          for (String l : r.getErr()) out.append("ERR: ").append(l).append("\n");
+                          runOnUiThread(() -> {
+                              status.setText(out.toString());
+                              runBtn.setEnabled(true);
+                          });
+                      } catch (Exception e) {
+                          runOnUiThread(() -> {
+                              status.setText("FAIL: " + e.getMessage());
+                              runBtn.setEnabled(true);
+                          });
+                      }
+                  }).start();
+              }
+          }
+          EOF
+
+          cat > app/src/main/assets/gilla_unban.sh <<'EOF'
+          #!/system/bin/sh
+          set -eu
+          PKG="${GILLA_PKG:-}"
+          if [ -z "$PKG" ]; then
+            PKG=$(pm list packages 2>/dev/null | grep -i gilla | head -1 | sed 's/^package://')
+          fi
+          [ -n "$PKG" ] || { echo "[gilla-unban] FAIL: gilla package not found"; exit 1; }
+          RESET_ACCOUNT="${RESET_ACCOUNT:-1}"
+          HIDE_ROOT="${HIDE_ROOT:-1}"
+          log() { echo "[gilla-unban] $*"; }
+          log "target=$PKG"
+
+          RP=""
+          command -v resetprop >/dev/null 2>&1 && RP="resetprop"
+          log "resetprop=${RP:-MISSING}"
+
+          SEED=$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr -d '-')
+          [ -n "$SEED" ] || SEED=$(date +%s | md5sum | cut -d' ' -f1)
+          SERIAL="GILLA-$(echo "$SEED" | cut -c1-8)"
+          AID="$(echo "$SEED" | cut -c1-16)"
+          FP="google/hawkeye/hawkeye:12/SQ3A.220605.009.A1/$(echo "$SEED" | cut -c17-22):user/release-keys"
+          VB="$(echo "$SEED" | cut -c1-64)"
+          BOOTID="$(echo "$SEED" | cut -c23-54)"
+          MAC="02:$(echo "$SEED" | cut -c1-2 | tr 'a-f' 'A-F'):$(echo "$SEED" | cut -c3-4 | tr 'a-f' 'A-F'):$(echo "$SEED" | cut -c5-6 | tr 'a-f' 'A-F'):$(echo "$SEED" | cut -c7-8 | tr 'a-f' 'A-F'):$(echo "$SEED" | cut -c9-10 | tr 'a-f' 'A-F')"
+
+          if [ -n "$RP" ]; then
+            for kv in \
+              "ro.serialno=$SERIAL" \
+              "ro.boot.serialno=$SERIAL" \
+              "ro.boot.wifimacaddr=$MAC" \
+              "ro.boot.btmacaddr=$MAC" \
+              "ro.boot.bootreason=reboot" \
+              "ro.product.model=Quest 3" \
+              "ro.product.manufacturer=Meta" \
+              "ro.product.device=hawkeye" \
+              "ro.product.name=hawkeye" \
+              "ro.product.brand=oculus" \
+              "ro.product.system.name=hawkeye" \
+              "ro.product.vendor.name=hawkeye" \
+              "ro.product.odm.name=hawkeye" \
+              "ro.build.fingerprint=$FP" \
+              "ro.boot.fingerprint=$FP" \
+              "ro.vendor.build.fingerprint=$FP" \
+              "ro.system.build.fingerprint=$FP" \
+              "ro.boot.vbmeta.digest=$VB" \
+              "ro.boot.verifiedbootstate=green" \
+              "ro.boot.flash.locked=1" \
+              "ro.boot.veritymode=enforcing" \
+              "ro.boot.veritymode.managed=yes" \
+              "ro.debuggable=0" \
+              "ro.secure=1" \
+              "ro.adb.secure=1" \
+              "service.adb.root=0" \
+              "service.adb.tcp.port=0" \
+              "persist.sys.usb.config=none" \
+              "sys.usb.config=none" \
+              "ro.kernel.qemu=0" \
+              "ro.kernel.qemu.gles=0" \
+              "ro.hardware=hawkeye" \
+              "ro.boot.hardware=hawkeye" \
+              "ro.boot.hardware.platform=hawkeye" \
+              "ro.bootmode=normal" \
+              "ro.boot.mode=normal" \
+              "ro.build.type=user" \
+              "ro.build.tags=release-keys" \
+              "ro.build.version.security_patch=2024-05-05" \
+              "ro.boot.verifiedbooterror=" \
+              "ro.boot.verifyerrorpart="
+            do
+              $RP "${kv%%=*}" "${kv#*=}" 2>/dev/null || true
+            done
+            log "props rotated ($SERIAL)"
+          fi
+
+          if [ -f /data/system/users/0/settings_secure.xml ]; then
+            stop 2>/dev/null || true
+            sleep 1
+            sed -i "s|name=\"android_id\" value=\"[^\"]*\"|name=\"android_id\" value=\"$AID\"|" \
+              /data/system/users/0/settings_secure.xml 2>/dev/null || true
+            start 2>/dev/null || true
+            sleep 2
+          fi
+          settings --user 0 put secure android_id "$AID" 2>/dev/null || true
+          echo "$BOOTID" > /proc/sys/kernel/random/boot_id 2>/dev/null || true
+          log "android_id=$AID"
+
+          if [ "$HIDE_ROOT" = "1" ]; then
+            if command -v magisk >/dev/null 2>&1; then
+              magisk --denylist add "$PKG" 2>/dev/null || true
+              magisk --denylist add com.google.android.gms 2>/dev/null || true
+              magisk --denylist add com.google.android.gms.unstable 2>/dev/null || true
+              magisk --denylist add com.google.android.gms.persistent 2>/dev/null || true
+            fi
+            if [ -d /data/adb/modules/zygisk_shamiko ]; then
+              mkdir -p /data/adb/shamiko
+              grep -qxF "$PKG" /data/adb/shamiko/whitelist 2>/dev/null || \
+                echo "$PKG" >> /data/adb/shamiko/whitelist
+            fi
+            for p in /system/xbin/su /system/bin/su /sbin/su /system/xbin/daemonsu \
+                     /system/bin/magisk /system/xbin/magisk /sbin/magisk /debug_ramdisk/su \
+                     /system/bin/su.policy /vendor/bin/su; do
+              [ -e "$p" ] && chmod 000 "$p" 2>/dev/null || true
+            done
+            log "root hidden"
+          fi
+
+          if [ "$RESET_ACCOUNT" = "1" ]; then
+            pm clear "$PKG" 2>/dev/null || true
+            for d in /data/data/$PKG /data/user/0/$PKG /data/user_de/0/$PKG \
+                     /data/media/0/Android/data/$PKG /sdcard/Android/data/$PKG \
+                     /data/local/tmp/$PKG; do
+              [ -d "$d" ] && rm -rf "$d" 2>/dev/null || true
+            done
+            log "token store wiped"
+          fi
+
+          am force-stop "$PKG" 2>/dev/null || true
+          log "verify: serial=$(getprop ro.serialno) aid=$(settings --user 0 get secure android_id)"
+          EOF
+
+      - name: Build APK
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gilla-unbanner-apk
+          path: app/build/outputs/apk/release/*.apk
